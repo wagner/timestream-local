@@ -21,7 +21,7 @@ require_relative "timestream_local/web_ui"
 require_relative "timestream_local/server"
 
 module TimestreamLocal
-  VERSION = "1.6.0"
+  VERSION = "1.6.1"
 
   module_function
 
