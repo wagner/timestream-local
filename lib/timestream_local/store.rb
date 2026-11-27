@@ -556,12 +556,27 @@ module TimestreamLocal
         return :inserted
       end
 
-      return :rejected_version if row[:version] <= current
+      if row[:version] <= current
+        # Only a different value needs a higher version (API_WriteRecords); an
+        # identical rewrite at the same version is an idempotent no-op.
+        return :unchanged if row[:version] == current && same_values?(raw, row)
+
+        return :rejected_version
+      end
 
       assignments = ["__version = ?"] + row[:columns].keys.map { |c| "#{quote_ident(c)} = ?" }
       values = [row[:version]] + row[:columns].values.map { |(_, value)| value } + [row[:id]]
       @db.execute("UPDATE #{raw} SET #{assignments.join(', ')} WHERE __id = ?", values)
       :updated
+    end
+
+    # Compares only the columns the write carries: an update leaves the others
+    # as they were, so omitting them changes nothing either.
+    def same_values?(raw, row)
+      names = row[:columns].keys
+      stored = @db.execute("SELECT #{names.map { |c| quote_ident(c) }.join(', ')} FROM #{raw} WHERE __id = ?",
+                           [row[:id]]).first
+      stored == row[:columns].values.map { |(_, value)| value }
     end
   end
 end

@@ -9,6 +9,18 @@ a version heading; see [Releasing](README.md#releasing).
 
 ## [Unreleased]
 
+### Fixed
+
+- A scheduled query run can overwrite rows an earlier run wrote. Runs wrote
+  with no `Version`, so every overlapping row hit the existing version 1 and
+  the run failed with `RejectedRecordsException`; a backfill over buckets the
+  periodic query had already filled never landed. Records now carry a version
+  from the time the run was triggered, as in real Timestream, so the later run
+  wins even with an older `InvocationTime`.
+- `WriteRecords` accepts a record identical to the stored one at the same
+  version, as a no-op. It was rejected; only a different value needs a higher
+  version.
+
 ## [1.6.0] - 2026-11-09
 
 ### Fixed

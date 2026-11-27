@@ -158,6 +158,54 @@ class ScheduledQueryTest < TimestreamTest
     end
   end
 
+  def last_run(arn, message)
+    eventually(message) do
+      query_client.describe_scheduled_query(scheduled_query_arn: arn).scheduled_query.last_run_summary
+    end
+  end
+
+  # A backfill over buckets a periodic run already wrote: run versions follow
+  # trigger order, not InvocationTime, so the backfill's older InvocationTime
+  # still overwrites. Its NULL attribute is not written, so the stored one stays.
+  def test_a_later_run_overwrites_rows_an_earlier_run_wrote
+    with_table do |database_name, source|
+      seed(database_name, source)
+      target = unique("agg")
+      write_client.create_table(database_name: database_name, table_name: target)
+      configuration = target_configuration(database_name, target)
+      configuration[:timestream_configuration][:multi_measure_mappings][:multi_measure_attribute_mappings] << {
+        source_column: "label", measure_value_type: "VARCHAR"
+      }
+
+      periodic = create_query(
+        query_string: rollup_sql(database_name, source).sub("count(*) AS events", "count(*) AS events, 'periodic' AS label"),
+        target: configuration
+      )
+      query_client.execute_scheduled_query(scheduled_query_arn: periodic, invocation_time: BASE_TIME)
+      assert_equal "AUTO_TRIGGER_SUCCESS", last_run(periodic, "the periodic run").run_status
+
+      backfill = create_query(query_string: <<~SQL, target: configuration)
+        SELECT bin(time, 1m) AS binned, host, count(*) * 10 AS events, CAST(NULL AS VARCHAR) AS label
+        FROM "#{database_name}"."#{source}"
+        WHERE time >= '2026-03-01 12:00:00' AND time < '2026-03-01 12:01:00'
+        GROUP BY bin(time, 1m), host
+      SQL
+      query_client.execute_scheduled_query(scheduled_query_arn: backfill, invocation_time: BASE_TIME - 60)
+      summary = last_run(backfill, "the backfill run")
+      assert_equal "AUTO_TRIGGER_SUCCESS", summary.run_status, summary.failure_reason
+
+      rows = target_rows(database_name, target).sort_by { |row| row["host"] }
+      assert_equal %w[20 10], rows.map { |row| row["events"] }
+      assert_equal %w[periodic periodic], rows.map { |row| row["label"] }
+
+      # Rerunning the same invocation is a newer trigger too, so it succeeds.
+      query_client.execute_scheduled_query(scheduled_query_arn: periodic, invocation_time: BASE_TIME)
+      eventually("the rerun to overwrite the backfill") do
+        target_rows(database_name, target).map { |row| row["events"] }.sort == %w[1 2]
+      end
+    end
+  end
+
   def test_describe_reports_the_last_run
     with_table do |database_name, source|
       seed(database_name, source)

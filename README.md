@@ -151,9 +151,10 @@ Java v2 needs `endpointDiscoveryEnabled(false)` alongside `endpointOverride`.
 
 `WriteRecords` covers single-measure and multi-measure records, `CommonAttributes`
 merging, all four `TimeUnit` values, and Timestream's versioned upsert semantics:
-identity is (dimensions, measure name, time), a higher `Version` overwrites, and an
-equal or lower one is rejected with `RejectedRecordsException` reporting
-`ExistingVersion`. Valid records in a partially rejected batch are still ingested.
+identity is (dimensions, measure name, time), a higher `Version` overwrites, and a
+different value at an equal or lower one is rejected with `RejectedRecordsException`
+reporting `ExistingVersion`. Resending identical values at the same version is a
+no-op that succeeds. Valid records in a partially rejected batch are still ingested.
 
 Columns are created on write, as Timestream does — new dimensions and measures
 appear automatically, and `SELECT *` returns them in Timestream's order
@@ -330,6 +331,11 @@ parameter rather than substituted into the SQL. A run writes its results into
 `TargetConfiguration.TimestreamConfiguration` using `TimeColumn`,
 `DimensionMappings` and `MultiMeasureMappings`; result columns not named in the
 mappings are dropped, and rows with a null time or null dimension are skipped.
+Each run's records carry a `Version` taken from the wall clock when it was
+triggered, not from `InvocationTime`, so a later run — a rerun or a backfill
+with a past `InvocationTime` — overwrites rows an earlier one wrote. Null
+measure attributes are not written, so an overwrite leaves those stored values
+in place.
 
 Execution is asynchronous, as it is in the real service: `ExecuteScheduledQuery`
 returns immediately and the run — including the completion callback — happens on

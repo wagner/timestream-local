@@ -46,6 +46,8 @@ module TimestreamLocal
       @store = store
       @write_api = write_api
       @query_api = query_api
+      @version_lock = Mutex.new
+      @last_version = 0
     end
 
     def create_scheduled_query(params)
@@ -96,7 +98,7 @@ module TimestreamLocal
       record = @store.scheduled_query(require_arn(params))
       invocation_time = parse_invocation_time(params["InvocationTime"])
 
-      start(record, invocation_time)
+      start(record, invocation_time, run_version)
       {}
     end
 
@@ -116,17 +118,29 @@ module TimestreamLocal
 
     private
 
-    def start(record, invocation_time)
-      Thread.new { run(record, invocation_time) }
+    def start(record, invocation_time, version)
+      Thread.new { run(record, invocation_time, version) }
     end
 
-    def run(record, invocation_time)
+    # Results are "assigned a version based on when the invocation was triggered",
+    # so a later run overwrites an earlier one's rows whatever InvocationTime each
+    # was given (scheduledqueries-patterns-latearrive). That is the wall clock at
+    # trigger time, not InvocationTime: a backfill passes a past InvocationTime
+    # and must still overwrite what the periodic runs wrote. Kept strictly
+    # increasing so two triggers in the same millisecond do not tie.
+    def run_version
+      @version_lock.synchronize do
+        @last_version = [(Time.now.to_r * 1000).to_i, @last_version + 1].max
+      end
+    end
+
+    def run(record, invocation_time, version)
       arn = record["arn"]
       started = now_monotonic
       Log.event("scheduled_query.start", name: record["name"], arn: arn, invocation_time: invocation_time)
       begin
         columns, rows, _types, scanned = execute_query(record, invocation_time)
-        ingested, written = write_results(record, columns, rows)
+        ingested, written = write_results(record, columns, rows, version)
         summary = run_summary(invocation_time, started, "AUTO_TRIGGER_SUCCESS",
                               ingested: ingested, result_rows: rows.size,
                               scanned: scanned, written: written)
@@ -159,12 +173,12 @@ module TimestreamLocal
 
     # Returns what was ingested, as a count and as approximate bytes: the run
     # summary reports both, and they are not the same field.
-    def write_results(record, columns, rows)
+    def write_results(record, columns, rows, version)
       target = record.dig("target", "TimestreamConfiguration")
       return [0, 0] if target.nil?
 
       index = columns.each_with_index.to_h
-      records = rows.filter_map { |row| build_record(target, index, row, columns) }
+      records = rows.filter_map { |row| build_record(target, index, row, columns, version) }
       return [0, 0] if records.empty?
 
       records.each_slice(MAX_RECORDS_PER_REQUEST) do |batch|
@@ -177,7 +191,7 @@ module TimestreamLocal
 
     # Result columns not named in the mappings are dropped, as they are by the
     # real service.
-    def build_record(target, index, row, columns)
+    def build_record(target, index, row, columns, version)
       time = column_value(row, index, target["TimeColumn"])
       return nil if time.nil?
 
@@ -196,7 +210,8 @@ module TimestreamLocal
         "Dimensions" => dimensions,
         "MeasureName" => measure_name(target, index, row, columns),
         "MeasureValueType" => "MULTI",
-        "MeasureValues" => measure_values
+        "MeasureValues" => measure_values,
+        "Version" => version
       }
     end
 

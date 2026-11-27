@@ -228,6 +228,30 @@ class WriteApiTest < TimestreamTest
     end
   end
 
+  # Only a different value needs a higher version, so resending a record as it
+  # is stored succeeds -- for a multi-measure record, also when it carries only
+  # some of the stored attributes.
+  def test_an_identical_rewrite_at_the_same_version_is_accepted
+    with_table do |database_name, table_name|
+      record = {
+        dimensions: [{ name: "h", value: "x" }], measure_name: "m", measure_value_type: "MULTI",
+        time: millis(Time.now)
+      }
+      both = [{ name: "a1", value: "3", type: "BIGINT" }, { name: "a4", value: "7", type: "BIGINT" }]
+      write = ->(values) { write_client.write_records(database_name: database_name, table_name: table_name,
+                                                      records: [record.merge(measure_values: values)]) }
+
+      write.call(both)
+      assert_equal 1, write.call(both).records_ingested.total
+      assert_equal 1, write.call([both.last]).records_ingested.total
+
+      error = assert_raises(Aws::TimestreamWrite::Errors::RejectedRecordsException) do
+        write.call([{ name: "a4", value: "8", type: "BIGINT" }])
+      end
+      assert_equal 1, error.rejected_records.first.existing_version
+    end
+  end
+
   def test_partial_batches_ingest_the_valid_records
     with_table do |database_name, table_name|
       error = assert_raises(Aws::TimestreamWrite::Errors::RejectedRecordsException) do
